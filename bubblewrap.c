@@ -19,23 +19,32 @@
 
 #include "config.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/mount.h>
+#include <linux/prctl.h>
 #include <poll.h>
 #include <sched.h>
 #include <limits.h>
 #include <pwd.h>
 #include <grp.h>
 #include <ctype.h>
+#include <signal.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/eventfd.h>
 #include <sys/fsuid.h>
 #include <sys/signalfd.h>
 #include <sys/capability.h>
 #include <sys/prctl.h>
+#include <sys/pidfd.h>
 #include <linux/sched.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
+#include <unistd.h>
 
 #include "utils.h"
 #include "network.h"
@@ -50,6 +59,10 @@
  * For example, on at least one x86_64 machine, the actual limit seems to be
  * 2^64 - 2^12. */
 #define MAX_TMPFS_BYTES ((size_t) (SIZE_MAX >> 1))
+
+/* request: "ro-bind\0" SRC "\0" DEST "\0", each path shorter than PATH_MAX */
+#define MOUNT_REQUEST_MAX (16 + 2 * PATH_MAX)
+#define ERROR_BUF_SIZE 8192
 
 /* Globals to avoid having to use getuid(), since the uid/gid changes during runtime */
 static uid_t real_uid;
@@ -96,6 +109,8 @@ static int next_perms = -1;
 static size_t next_size_arg = 0;
 static int next_overlay_src_count = 0;
 static bool opt_not_a_security_boundary = false;
+static int opt_mount_socket = -1;
+static int clone_flags;
 
 #define CAP_TO_MASK_0(x) (1L << ((x) & 31))
 #define CAP_TO_MASK_1(x) CAP_TO_MASK_0(x - 32)
@@ -320,6 +335,7 @@ usage (int ecode, FILE *out)
            "    --unsetenv VAR               Unset an environment variable\n"
            "    --lock-file DEST             Take a lock on DEST while sandbox is running\n"
            "    --sync-fd FD                 Keep this fd open while sandbox is running\n"
+           "    --mount-socket FD            Socket for mount server\n"
            "    --bind SRC DEST              Bind mount the host path SRC on DEST\n"
            "    --bind-try SRC DEST          Equal to --bind but ignores non-existent SRC\n"
            "    --dev-bind SRC DEST          Bind mount the host path SRC on DEST, allowing device access\n"
@@ -1027,9 +1043,10 @@ ensure_node_at (int parent_fd, const char *name, NodeType node_type, int perms,
 
 /* Sets errno on error (!= 0), ignores trailing slashes */
 static int
-ensure_newroot_parents_at (const char *path,
-                           mode_t      mode,
-                           char      **last_component)
+ensure_parents_at_root (const char *root,
+                        const char *path,
+                        mode_t      mode,
+                        char      **last_component)
 {
   cleanup_free char *fn = NULL;
   char *p;
@@ -1043,7 +1060,7 @@ ensure_newroot_parents_at (const char *path,
   fn = xstrdup (path);
   p = fn;
 
-  cleanup_fd int parent_fd = openat_in_root ("/newroot", "/", O_DIRECTORY | O_PATH | O_CLOEXEC);
+  cleanup_fd int parent_fd = openat_in_root (root, "/", O_DIRECTORY | O_PATH | O_CLOEXEC);
 
   while (*p == '/')
     p++;
@@ -1073,7 +1090,7 @@ ensure_newroot_parents_at (const char *path,
 
       char saved = *after_component;
       *after_component = 0;
-      cleanup_fd int new_parent_fd = openat_in_root ("/newroot", fn, O_DIRECTORY | O_PATH | O_CLOEXEC);
+      cleanup_fd int new_parent_fd = openat_in_root (root, fn, O_DIRECTORY | O_PATH | O_CLOEXEC);
       *after_component = saved;
       if (new_parent_fd < 0)
         return -1;
@@ -1229,7 +1246,7 @@ setup_newroot (bool unshare_pid)
               (op->perms & 0007) == 0)
             parent_mode &= ~0005U;
 
-          parent_fd = ensure_newroot_parents_at (op->dest, parent_mode, &name);
+          parent_fd = ensure_parents_at_root ("/newroot", op->dest, parent_mode, &name);
 
           if (parent_fd < 0)
             die_with_error ("Can't mkdir parents for %s", op->dest);
@@ -2013,6 +2030,23 @@ parse_args_recurse (int          *argcp,
 
           argv += 2;
           argc -= 2;
+        }
+      else if (strcmp (arg, "--mount-socket") == 0)
+        {
+          int the_fd;
+          char *endptr;
+
+          if (argc < 2)
+            die ("--mount-socket takes one argument");
+
+          the_fd = strtol (argv[1], &endptr, 10);
+          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
+            die ("Invalid fd: %s", argv[1]);
+
+          opt_mount_socket = the_fd;
+
+          argv += 1;
+          argc -= 1;
         }
       else if (strcmp (arg, "--overlay-src") == 0)
         {
@@ -2875,18 +2909,304 @@ namespace_ids_write (int    fd,
     }
 }
 
+
+/* Split a message of NUL-terminated fields. Returns the number of fields
+   (only the first MAX are stored in RES), or -1 if the message is empty or
+   not NUL-terminated. */
+static int
+split_message (char *buf, int n, char **res, int max)
+{
+  if (n <= 0 || buf[n - 1] != '\0')
+    return -1;
+
+  int count = 0;
+  char *start = buf;
+  for (int i = 0; i < n; ++i)
+    {
+      if (buf[i] == '\0')
+        {
+          if (count < max)
+            res[count] = start;
+          count++;
+          start = buf + i + 1;
+        }
+    }
+  return count;
+}
+
+
+static void
+send_reply_error (int sock, int err, const char *what)
+{
+  char buf[ERROR_BUF_SIZE];
+  int len = snprintf (buf, sizeof buf, "error%c%d%c%s: %s%c",
+                      0, err, 0, what, strerror (err), 0);
+
+  if (len < 0)
+    return;
+  if ((size_t) len >= sizeof buf)
+    {
+      len = sizeof buf;
+      buf[len - 1] = '\0';
+    }
+
+  (void) TEMP_FAILURE_RETRY (send (sock, buf, len, MSG_NOSIGNAL));
+}
+
+static void
+send_reply_ok (int sock)
+{
+  static const char ok[] = "ok";
+  (void) TEMP_FAILURE_RETRY (send (sock, ok, sizeof ok, MSG_NOSIGNAL));
+}
+
+/* A zero-length read on a SOCK_SEQPACKET socket is either an empty message
+   or EOF; only in the latter case has the peer hung up. */
+static bool
+peer_hung_up (int sock)
+{
+  struct pollfd pfd = { .fd = sock, .events = POLLRDHUP };
+  return poll (&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP)) != 0;
+}
+
+static void
+handle_message (int mount_sock, int handoff_sock, char *message[])
+{
+  bool readonly;
+  if (strcmp (message[0], "ro-bind") == 0)
+    readonly = true;
+  else if (strcmp (message[0], "bind") == 0)
+    readonly = false;
+  else
+    return send_reply_error (mount_sock, EBADMSG, "invalid action");
+
+  const char *src = message[1];
+  const char *dest = message[2];
+
+  struct mount_attr attr = {
+    .attr_clr = 0,
+    .attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | (readonly ? MOUNT_ATTR_RDONLY : 0),
+  };
+
+  cleanup_fd int fd = open_tree_attr (AT_FDCWD, src,
+                                      OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC,
+                                      &attr, sizeof attr);
+  if (fd == -1)
+    return send_reply_error (mount_sock, errno, "open_tree_attr");
+
+  if (send_mount_request (handoff_sock, fd, dest) < 0)
+    return send_reply_error (mount_sock, errno, "send to attacher");
+
+  char buf[ERROR_BUF_SIZE];
+  ssize_t n = TEMP_FAILURE_RETRY (recv (handoff_sock, buf, sizeof buf, 0));
+  if (n < 0)
+    return send_reply_error (mount_sock, errno, "recv from attacher");
+  if (n == 0)
+    return send_reply_error (mount_sock, EPIPE, "attacher exited");
+
+  (void) TEMP_FAILURE_RETRY (send (mount_sock, buf, n, MSG_NOSIGNAL));
+}
+
+/* Make the attacher non-dumpable and keep only CAP_SYS_ADMIN (for move_mount).
+   Non-dumpable: our mm belongs to the host userns, so ptrace needs CAP_SYS_PTRACE
+   there; otherwise a sandbox with --cap-add ALL and no --unshare-pid could take us
+   over, escaping its seccomp filter, LSM label and --new-session. */
+static void
+harden_attacher (void)
+{
+  struct __user_cap_header_struct hdr = { _LINUX_CAPABILITY_VERSION_3, 0 };
+  struct __user_cap_data_struct data[2] = { { 0 } };
+
+  if (prctl (PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+    die_with_error ("prctl(PR_SET_DUMPABLE)");
+
+  data[0].effective = CAP_TO_MASK_0 (CAP_SYS_ADMIN);
+  data[0].permitted = CAP_TO_MASK_0 (CAP_SYS_ADMIN);
+  /* Not fatal: some container managers deny capset() via seccomp (see
+     drop_all_caps), and keeping more caps is no less safe than before. */
+  (void) capset (&hdr, data);
+}
+
+/* Fork the attacher: once the sandbox is set up it joins the sandbox's
+   namespaces (user, mount, and whichever of net, ipc, uts and cgroup it
+   unshared) and attaches the detached mount trees the broker sends it. It
+   stays in the host pid namespace, out of the sandbox's reach. */
+static void
+run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
+{
+  cleanup_fd int sandbox_pidfd = pidfd_open(sandbox_pid, 0);
+  if (sandbox_pidfd == -1)
+    die_with_error ("pidfd_open()");
+
+  cleanup_fd int sandbox_user_ns = -1;
+  if (opt_unshare_user)
+    {
+      cleanup_free char *user_ns_path = xasprintf ("%d/ns/user", sandbox_pid);
+      sandbox_user_ns = openat (proc_fd, user_ns_path, O_RDONLY | O_CLOEXEC);
+      if (sandbox_user_ns == -1)
+        die_with_error ("open /proc/%s failed", user_ns_path);
+    }
+
+  pid_t parent_pid = getpid ();
+  pid_t pid = fork ();
+  if (pid == -1)
+    die_with_error ("fork()");
+
+  if (pid > 0)
+    return;
+
+  if (prctl (PR_SET_PDEATHSIG, SIGKILL) == -1)
+    die_with_error ("prctl");
+  if (parent_pid != getppid ())
+    _exit (0);
+
+  /* sandbox_user_ns last: it is -1 without --unshare-user, which ends the list */
+  int dont_close[] = { handoff_sock, mount_ready_pipe, sandbox_pidfd, sandbox_user_ns, -1 };
+  fdwalk (close_extra_fds, dont_close);
+
+  /* fd opened before the sandbox was released, so this is the userns owning
+     its mount ns, not a nested one created later (--uid, --disable-userns) */
+  if (opt_unshare_user && setns (sandbox_user_ns, CLONE_NEWUSER) != 0)
+    die_with_error ("setns(CLONE_NEWUSER)");
+
+  /* Wait until the sandbox is set up (uid map written, pivot_root done).
+     EOF means setup failed; bwrap reports that itself. */
+  char data;
+  if (TEMP_FAILURE_RETRY (read (mount_ready_pipe, &data, 1)) != 1)
+    _exit (0);
+  close (mount_ready_pipe);
+
+  /* Only what the sandbox unshared: joining a host namespace needs CAP_SYS_ADMIN in the host userns.
+     No CLONE_NEWPID: staying in the host pid ns keeps the attacher invisible to a sandbox with --unshare-pid. */
+  int flags = clone_flags & (CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP);
+  if (setns (sandbox_pidfd, flags) != 0)
+    die_with_error ("setns()");
+  close (steal_fd (&sandbox_pidfd));
+  close (steal_fd (&sandbox_user_ns));
+
+  harden_attacher ();
+
+  for (;;)
+    {
+      char dest[PATH_MAX];
+      int len;
+
+      cleanup_fd int src_fd = read_mount_request (handoff_sock, dest, sizeof dest, &len);
+      if (len == 0)
+        break;  /* broker exited */
+      if (len < 0)
+        die_with_error ("recv on handoff socket");
+      if (src_fd < 0 || dest[len - 1] != '\0')
+        {
+          send_reply_error (handoff_sock, EPROTO, "malformed request from broker");
+          continue;
+        }
+
+      struct stat sbuf;
+      if (fstat (src_fd, &sbuf) == -1)
+        {
+          send_reply_error (handoff_sock, errno, "fstat");
+          continue;
+        }
+
+      NodeType node_type = S_ISDIR (sbuf.st_mode) ? NODE_TYPE_DIR : NODE_TYPE_FILE;
+
+      cleanup_free char *name = NULL;
+      cleanup_fd int dest_parent_fd = ensure_parents_at_root ("/", dest, 0755, &name);
+      if (dest_parent_fd < 0)
+        {
+          send_reply_error (handoff_sock, errno, "ensure_parents_at_root");
+          continue;
+        }
+
+      cleanup_fd int dst_fd = ensure_node_at (dest_parent_fd, name, node_type, -1, 0);
+      if (dst_fd == -1)
+        {
+          send_reply_error (handoff_sock, errno, "ensure_node_at");
+          continue;
+        }
+
+      if (move_mount (src_fd, "", dst_fd, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) == -1)
+        {
+          send_reply_error (handoff_sock, errno, "move_mount");
+          continue;
+        }
+
+      send_reply_ok (handoff_sock);
+    }
+  _exit (0);
+}
+
+/* Fork the broker: it validates client requests and opens the source trees
+   from a user namespace of its own, a sibling of the sandbox's, so no
+   capability the sandbox may hold reaches this view of the host. */
+static void
+run_mount_broker (int mount_sock, int handoff_sock)
+{
+  pid_t parent_pid = getpid ();
+  pid_t pid = fork ();
+  if (pid == -1)
+    die_with_error ("fork()");
+
+  if (pid > 0)
+    return;
+
+  if (prctl (PR_SET_PDEATHSIG, SIGKILL) == -1)
+    die_with_error ("prctl");
+  if (parent_pid != getppid ())
+    _exit (0);
+
+  int dont_close[] = { mount_sock, handoff_sock, -1 };
+  fdwalk (close_extra_fds, dont_close);
+
+  if (unshare (CLONE_NEWUSER | CLONE_NEWNS))
+    die_with_error ("unshare");
+
+  for (;;)
+    {
+      char buf[MOUNT_REQUEST_MAX];
+      ssize_t n = TEMP_FAILURE_RETRY (recv (mount_sock, buf, sizeof buf, MSG_TRUNC));
+      if (n < 0)
+        die_with_error ("recv on mount socket");
+      if (n == 0)
+        {
+          if (peer_hung_up (mount_sock))
+            break;
+          send_reply_error (mount_sock, EBADMSG, "empty message");
+          continue;
+        }
+      if ((size_t) n > sizeof buf)
+        {
+          send_reply_error (mount_sock, ENAMETOOLONG, "message too long");
+          continue;
+        }
+
+      char *message[3];
+      if (split_message (buf, n, message, 3) != 3)
+        {
+          send_reply_error (mount_sock, EBADMSG, "invalid message");
+          continue;
+        }
+
+      handle_message (mount_sock, handoff_sock, message);
+    }
+  _exit (0);
+}
+
+
 int
 main (int    argc,
       char **argv)
 {
   mode_t old_umask;
   const char *base_path = NULL;
-  int clone_flags;
   char *old_cwd = NULL;
   pid_t pid;
   int event_fd = -1;
   int child_wait_fd = -1;
   int setup_finished_pipe[] = {-1, -1};
+  int mount_ready_pipe[] = {-1, -1};
+  int handoff_mount_sockets[] = {-1, -1};
   const char *new_cwd;
   uid_t ns_uid;
   gid_t ns_gid;
@@ -3096,6 +3416,10 @@ main (int    argc,
         die_with_error ("pipe2()");
     }
 
+
+  if (opt_mount_socket != -1 && pipe2 (mount_ready_pipe, O_CLOEXEC) == -1)
+    die_with_error ("pipe2()");
+
   /* Switch to the custom user ns before the clone, gets us privs in that ns (assuming its a child of the current and thus allowed) */
   if (opt_userns_fd != -1 && setns (opt_userns_fd, CLONE_NEWUSER) != 0)
     {
@@ -3146,6 +3470,20 @@ main (int    argc,
       /* Discover namespace ids before we drop privileges */
       namespace_ids_read (pid);
 
+      if (opt_mount_socket != -1)
+        {
+          create_fd_socketpair (handoff_mount_sockets);
+          run_mount_broker(opt_mount_socket, handoff_mount_sockets[0]);
+          run_attacher(pid, mount_ready_pipe[0], handoff_mount_sockets[1]);
+          /* Only the broker and attacher may hold these: otherwise neither
+             sees EOF when the other one exits. */
+          close (handoff_mount_sockets[0]);
+          close (handoff_mount_sockets[1]);
+          close (mount_ready_pipe[0]);
+          close (mount_ready_pipe[1]);
+          close (opt_mount_socket);
+        }
+
       /* Initial launched process, wait for pid 1 or exec:ed command to exit */
 
       if (opt_userns2_fd != -1 && setns (opt_userns2_fd, CLONE_NEWUSER) != 0)
@@ -3188,6 +3526,10 @@ main (int    argc,
 
       return monitor_child (event_fd, pid, setup_finished_pipe[0]);
     }
+
+  /* Don't leak socket into the sandbox */
+  if (opt_mount_socket != -1)
+    close (opt_mount_socket);
 
   if (opt_pidns_fd != -1)
     {
@@ -3466,6 +3808,13 @@ main (int    argc,
     }
   xsetenv ("PWD", new_cwd, 1);
   free (old_cwd);
+
+  if (mount_ready_pipe[1] != -1)
+    {
+      char data = 1;
+      (void) write_to_fd (mount_ready_pipe[1], &data, 1);
+      close (mount_ready_pipe[1]);
+    }
 
   if (opt_new_session &&
       setsid () == (pid_t) -1)
