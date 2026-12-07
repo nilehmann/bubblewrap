@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/param.h>
+#include <sys/sysmacros.h>
 #ifdef HAVE_SELINUX
 #include <selinux/selinux.h>
 #endif
@@ -1142,4 +1143,42 @@ close_fds (int fds[], int max_fds)
   for (int i = 0; i < max_fds; i++)
     if (fds[i] != -1)
       close (fds[i]);
+}
+
+/* Unix98 pseudo-terminal slaves: majors 136 to 143, 256 minors each */
+#define PTS_MAJOR_FIRST 136
+#define PTS_MAJOR_LAST  143
+
+/* Write into BUF the path in the sandbox's /dev where the terminal open on FD
+   is mounted: "/dev/host-pts-N" for the host's /dev/pts/N, else
+   "/dev/host-tty-MAJOR-MINOR". Directly in /dev, where ttyname () looks when
+   the host's /dev/pts/N does not resolve. Returns 0, or -1 with errno set. */
+int
+tty_mount_path (int fd, char *buf, size_t size)
+{
+  struct stat st;
+  int len;
+
+  if (fstat (fd, &st) == -1)
+    return -1;
+  if (!S_ISCHR (st.st_mode))
+    {
+      errno = ENOTTY;
+      return -1;
+    }
+
+  unsigned int maj = major (st.st_rdev);
+  unsigned int min = minor (st.st_rdev);
+  if (maj >= PTS_MAJOR_FIRST && maj <= PTS_MAJOR_LAST)
+    len = snprintf (buf, size, "/dev/host-pts-%u",
+                    (maj - PTS_MAJOR_FIRST) * 256 + min);
+  else
+    len = snprintf (buf, size, "/dev/host-tty-%u-%u", maj, min);
+
+  if (len < 0 || (size_t) len >= size)
+    {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
+  return 0;
 }

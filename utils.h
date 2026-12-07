@@ -322,3 +322,5 @@ int mount_setattr_wrapper (int dirfd, const char *path, unsigned int flags,
                            struct mount_attr *attr, size_t size);
 
 void close_fds (int fds[], int max_fds);
+
+int tty_mount_path (int fd, char *buf, size_t size);

@@ -2988,35 +2988,66 @@ peer_hung_up (int sock)
   return poll (&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP)) != 0;
 }
 
-static void
-forward_mount_request (int control_sock,
-                       int handoff_sock,
-                       bool readonly,
-                       const char *src,
-                       const char *dest)
+/* Clone the mount tree at PATH, with ATTRS, and have the attacher attach it at
+   DEST in the sandbox. With EXPECT, refuse unless PATH is that same file (as
+   fstat () gives it): PATH may name another file by the time we clone it.
+   Returns 0 on success, and the caller sends the reply. On failure, replies
+   the error on CONTROL_SOCK and returns -1. */
+static int
+attach_mount (int control_sock, int handoff_sock,
+              const char *path, unsigned int flags,
+              uint64_t attrs, const char *dest,
+              const struct stat *expect)
 {
   struct mount_attr attr = {
     .attr_clr = 0,
-    .attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | (readonly ? MOUNT_ATTR_RDONLY : 0),
+    .attr_set = MOUNT_ATTR_NOSUID | attrs,
   };
 
-  cleanup_fd int fd = open_tree_attr (AT_FDCWD, src,
-                                      OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC,
+  cleanup_fd int fd = open_tree_attr (AT_FDCWD, path,
+                                      OPEN_TREE_CLONE |  OPEN_TREE_CLOEXEC | flags,
                                       &attr, sizeof attr);
   if (fd == -1)
-    return reply_error (control_sock, errno, "open_tree_attr");
+    return reply_error (control_sock, errno, "open_tree_attr"), -1;
+
+  if (expect != NULL)
+    {
+      struct stat st;
+      if (fstat (fd, &st) == -1)
+        return reply_error (control_sock, errno, "fstat"), -1;
+      if (st.st_dev != expect->st_dev || st.st_ino != expect->st_ino ||
+          st.st_rdev != expect->st_rdev)
+        return reply_error (control_sock, ENXIO, "not the same file"), -1;
+    }
 
   if (send_mount_handoff (handoff_sock, fd, dest) < 0)
-    return reply_error (control_sock, errno, "send to attacher");
+    return reply_error (control_sock, errno, "send to attacher"), -1;
 
   char buf[ERROR_BUF_SIZE];
   ssize_t n = TEMP_FAILURE_RETRY (recv (handoff_sock, buf, sizeof buf, 0));
   if (n < 0)
-    return reply_error (control_sock, errno, "recv from attacher");
+    return reply_error (control_sock, errno, "recv from attacher"), -1;
   if (n == 0)
-    return reply_error (control_sock, EPIPE, "attacher exited");
+    return reply_error (control_sock, EPIPE, "attacher exited"), -1;
 
-  (void) TEMP_FAILURE_RETRY (send (control_sock, buf, n, MSG_NOSIGNAL));
+  if (!(n == 3 && memcmp("ok", buf, 3) == 0))
+    {
+      (void) TEMP_FAILURE_RETRY (send (control_sock, buf, n, MSG_NOSIGNAL));
+      return -1;
+    }
+  return 0;
+}
+
+static void
+forward_mount_request (int control_sock,
+                      int handoff_sock,
+                      bool readonly,
+                      const char *src,
+                      const char *dest)
+{
+  if (attach_mount(control_sock, handoff_sock, src, AT_RECURSIVE,
+                   MOUNT_ATTR_NODEV | (readonly ? MOUNT_ATTR_RDONLY : 0), dest, NULL) == 0)
+    reply_ok (control_sock);
 }
 
 /* Make the attacher non-dumpable and keep only CAP_SYS_ADMIN (for move_mount).
@@ -3119,6 +3150,12 @@ start_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
         }
 
       NodeType node_type = S_ISDIR (sbuf.st_mode) ? NODE_TYPE_DIR : NODE_TYPE_FILE;
+
+      if (umount2 (dest, MNT_DETACH) == -1 && errno != EINVAL && errno != ENOENT)
+        {
+          reply_error (handoff_sock, errno, "umount2");
+          continue;
+        }
 
       cleanup_free char *name = NULL;
       cleanup_fd int dest_parent_fd = ensure_parents_at_root ("/", dest, 0755, &name);
@@ -3350,6 +3387,34 @@ start_broker (int control_sock, int handoff_sock, int spawner_sock)
             forward_mount_request (control_sock, handoff_sock, true, message.argv[1], message.argv[2]);
             break;
           case ACTION_EXEC:
+            if (isatty (fds[0]))
+              {
+                cleanup_free char *proc_path = fd_to_proc_path (fds[0]);
+                cleanup_free char *tty_path = readlink_malloc (proc_path);
+                if (tty_path == NULL)
+                  {
+                    reply_error (control_sock, errno, "readlink");
+                    break;
+                  }
+                char tty_mount_dest[64];
+                if (tty_mount_path (fds[0], tty_mount_dest, sizeof tty_mount_dest) == -1)
+                  {
+                    reply_error (control_sock, errno, "tty_mount_path");
+                    break;
+                  }
+                /* The path is the client's name for its terminal: by now it
+                   may be another one, if that terminal closed and its number
+                   was reused */
+                struct stat tty_stat;
+                if (fstat (fds[0], &tty_stat) == -1)
+                  {
+                    reply_error (control_sock, errno, "fstat");
+                    break;
+                  }
+                if (attach_mount (control_sock, handoff_sock, tty_path, 0,
+                                  MOUNT_ATTR_RDONLY, tty_mount_dest, &tty_stat) != 0)
+                  break;
+              }
             if (send_control_message (spawner_sock, buf, n, fds, 4) == -1)
               reply_error (control_sock, errno, "spawner");
             else
