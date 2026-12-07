@@ -36,11 +36,11 @@ typedef enum {
 typedef struct {
   Action action;
   char *argv[CONTROL_MAX_ARGS];
-  size_t argc;
 } ControlMessage;
 
 bool  parse_control_message(void *buf, size_t len, ControlMessage *out);
 ssize_t read_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds);
+ssize_t send_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds);
 void  create_fd_socketpair (int sockets[2]);
 int   send_mount_request (int         sockfd,
                           int         src,

@@ -62,8 +62,6 @@
  * 2^64 - 2^12. */
 #define MAX_TMPFS_BYTES ((size_t) (SIZE_MAX >> 1))
 
-/* request: "ro-bind\0" SRC "\0" DEST "\0", each path shorter than PATH_MAX */
-#define MOUNT_REQUEST_MAX (16 + 2 * PATH_MAX)
 #define ERROR_BUF_SIZE 8192
 
 /* Globals to avoid having to use getuid(), since the uid/gid changes during runtime */
@@ -391,6 +389,20 @@ handle_die_with_parent (void)
 {
   if (opt_die_with_parent && prctl (PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
     die_with_error ("prctl");
+}
+
+/* Use PDEATHSIG to get SIGKILL when our parent dies. PARENT is the pid our
+ * parent had before we were created, as seen from our pid namespace: if it
+ * already died, we have been reparented and the signal would never come, so
+ * exit now.
+ */
+static void
+die_with_parent (pid_t parent)
+{
+  if (prctl (PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
+    die_with_error ("prctl");
+  if (getppid () != parent)
+    _exit (0);
 }
 
 static void
@@ -2937,6 +2949,23 @@ send_reply_ok (int sock)
   (void) TEMP_FAILURE_RETRY (send (sock, ok, sizeof ok, MSG_NOSIGNAL));
 }
 
+static void
+notify_child (int notify_fd, int status)
+{
+  char msg[32];
+  int len;
+
+  if (WIFEXITED (status))
+    len = snprintf (msg, sizeof msg, "exited%c%d%c", '\0', WEXITSTATUS (status), '\0');
+  else if (WIFSIGNALED (status))
+    len = snprintf (msg, sizeof msg, "killed%c%d%c", '\0', WTERMSIG (status), '\0');
+  else
+    len = -1;  /* stopped/continued: not reported without WUNTRACED/WCONTINUED */
+
+  if (len > 0 && (size_t) len < sizeof msg)
+    (void) TEMP_FAILURE_RETRY (write (notify_fd, msg, len));
+}
+
 /* A zero-length read on a SOCK_SEQPACKET socket is either an empty message
    or EOF; only in the latter case has the peer hung up. */
 static bool
@@ -3025,10 +3054,7 @@ run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
   if (pid > 0)
     return;
 
-  if (prctl (PR_SET_PDEATHSIG, SIGKILL) == -1)
-    die_with_error ("prctl");
-  if (parent_pid != getppid ())
-    _exit (0);
+  die_with_parent (parent_pid);
 
   /* sandbox_user_ns last: it is -1 without --unshare-user, which ends the list */
   int dont_close[] = { handoff_sock, mount_ready_pipe, sandbox_pidfd, sandbox_user_ns, -1 };
@@ -3108,7 +3134,153 @@ run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
 }
 
 static void
-run_control_broker (int control_sock, int handoff_sock)
+run_spawner (int sockfd)
+{
+  /* With CLONE_PARENT the spawner gets our parent, not us, as its parent */
+  pid_t parent_pid = getppid ();
+  pid_t pid = raw_clone (SIGCHLD | CLONE_PARENT, NULL);
+  if (pid == -1)
+    die_with_error ("clone()");
+  if (pid > 0)
+    return;
+
+  die_with_parent (parent_pid);
+  pid_t spawner_pid = getpid ();
+
+  if (setsid() == -1)
+    die_with_error ("setsid");
+
+  /* SIG_IGN would reap our children for us, and waitpid would see none */
+  if (signal (SIGCHLD, SIG_DFL) == SIG_ERR)
+    die_with_error ("signal SIGCHLD");
+
+  sigset_t mask, old_mask;
+  sigemptyset (&mask);
+  sigaddset (&mask, SIGCHLD);
+  if (sigprocmask (SIG_BLOCK, &mask, &old_mask) == -1)
+    die_with_error ("sigprocmask");
+
+  /* SIGPIPE: a write to a gone client fails with EPIPE instead of killing us */
+  if (signal (SIGPIPE, SIG_IGN) == SIG_ERR)
+    die_with_error ("signal SIGPIPE");
+
+  int signal_fd = signalfd (-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+  if (signal_fd == -1)
+    die_with_error ("signalfd()");
+
+  struct {
+    int notify_fd;
+    pid_t pid;
+  } children[100] = {};
+
+  for (;;)
+    {
+      struct pollfd poll_fds[] = {
+        {.fd = sockfd, .events = POLLIN },
+        {.fd = signal_fd, .events = POLLIN },
+      };
+
+      if (TEMP_FAILURE_RETRY (poll (poll_fds, N_ELEMENTS (poll_fds), -1)) == -1)
+        die_with_error ("poll()");
+
+      if (poll_fds[0].revents & POLLHUP)
+        break;
+
+      if (poll_fds[0].revents & POLLIN)
+        {
+          char buf[CONTROL_REQUEST_MAX];
+          int fds[] = {-1, -1, -1, -1};
+          ssize_t n = read_control_message (sockfd, buf, sizeof buf, fds, 4);
+          if (n == 0 || n == -1)
+            break;  /* the broker hung up, or the socket failed */
+          if (n == -2)
+            continue;  /* truncated: read_control_message closed its fds */
+
+          ControlMessage message;
+          if (!parse_control_message(buf, n, &message) || message.action != ACTION_EXEC)
+            {
+              close_fds (fds, N_ELEMENTS (fds));
+              continue;
+            }
+
+          int child_i = -1;
+          for (size_t i = 0; i < N_ELEMENTS (children); i++)
+            if (children[i].pid == 0)
+              {
+                child_i = i;
+                break;
+              }
+          if (child_i == -1)
+            {
+              close_fds(fds, 4);
+              continue;
+            }
+
+          pid_t child_pid = fork();
+          if (child_pid == 0)
+            {
+              if (opt_die_with_parent)
+                die_with_parent (spawner_pid);
+              if (signal (SIGPIPE, SIG_DFL) == SIG_ERR)
+                die_with_error ("signal SIGPIPE");
+              if (sigprocmask (SIG_SETMASK, &old_mask, NULL) == -1)
+                die_with_error ("sigprocmask");
+              if (setsid() == -1)
+                die_with_error ("setsid");
+              for (int i = 0; i < 3 && fds[i] != -1; i++) {
+                if (dup2 (fds[i], i) == -1)
+                  die_with_error ("dup2");
+                close(fds[i]);
+              }
+              if (ioctl (0, TIOCSCTTY, 0) == -1)
+                die_with_error ("ioctl");
+              chdir(message.argv[1]);
+              execvp(message.argv[2], message.argv + 2);
+              perror ("execvp()");
+              _exit (1);
+            }
+          if (child_pid > 0)
+            {
+              children[child_i].pid = child_pid;
+              children[child_i].notify_fd = fds[3];
+              close_fds(fds, 3);
+            }
+          else
+            {
+              close_fds (fds, 4);
+            }
+        }
+      if (poll_fds[1].revents & POLLIN)
+        {
+          struct signalfd_siginfo fdsi;
+          ssize_t s = read (signal_fd, &fdsi, sizeof (struct signalfd_siginfo));
+          if (s == -1 && errno != EINTR && errno != EAGAIN)
+            die_with_error ("read signalfd");
+
+          int status;
+          pid_t child;
+          while ((child = waitpid (-1, &status, WNOHANG)) > 0)
+            {
+              for (size_t i = 0; i < N_ELEMENTS (children); ++i)
+                if (children[i].pid == child)
+                  {
+                    if (children[i].notify_fd != -1)
+                      {
+                        notify_child(children[i].notify_fd, status);
+                        close(children[i].notify_fd);
+                      }
+                    children[i].pid = 0;
+                    break;
+                  }
+            }
+        }
+    }
+
+  _exit (0);
+}
+
+static void
+run_control_broker (int control_sock, int handoff_sock, int spawner_sock)
 {
   pid_t parent_pid = getpid ();
   pid_t pid = fork ();
@@ -3118,12 +3290,9 @@ run_control_broker (int control_sock, int handoff_sock)
   if (pid > 0)
     return;
 
-  if (prctl (PR_SET_PDEATHSIG, SIGKILL) == -1)
-    die_with_error ("prctl");
-  if (parent_pid != getppid ())
-    _exit (0);
+  die_with_parent (parent_pid);
 
-  int dont_close[] = { control_sock, handoff_sock, -1 };
+  int dont_close[] = { control_sock, handoff_sock, spawner_sock, -1 };
   fdwalk (close_extra_fds, dont_close);
 
   if (unshare (CLONE_NEWUSER | CLONE_NEWNS))
@@ -3132,8 +3301,8 @@ run_control_broker (int control_sock, int handoff_sock)
   for (;;)
     {
       char buf[CONTROL_REQUEST_MAX];
-      int fds[3];
-      ssize_t n = read_control_message (control_sock, buf, sizeof buf, fds, sizeof fds);
+      int fds[] = {-1, -1, -1, -1};
+      ssize_t n = read_control_message (control_sock, buf, sizeof buf, fds, 4);
       if (n == -1)
         break;
       if (n == 0 || n == -2)
@@ -3147,6 +3316,7 @@ run_control_broker (int control_sock, int handoff_sock)
       if (!parse_control_message(buf, n, &message))
         {
           send_reply_error (control_sock, EBADMSG, "failed to parse message");
+          close_fds (fds, N_ELEMENTS (fds));
           continue;
         }
 
@@ -3159,10 +3329,16 @@ run_control_broker (int control_sock, int handoff_sock)
             start_mount_handoff (control_sock, handoff_sock, true, message.argv[1], message.argv[2]);
             break;
           case ACTION_EXEC:
+            if (send_control_message(spawner_sock, buf, n, fds, 4) == -1)
+              send_reply_error(control_sock, errno, "spawner");
+            else
+              send_reply_ok(control_sock);
+            break;
           default:
             break;
         }
-
+      /* The spawner has its own copies now; bind requests carry none we use */
+      close_fds (fds, N_ELEMENTS (fds));
     }
   _exit (0);
 }
@@ -3181,6 +3357,7 @@ main (int    argc,
   int setup_finished_pipe[] = {-1, -1};
   int mount_ready_pipe[] = {-1, -1};
   int handoff_mount_sockets[] = {-1, -1};
+  int spawner_sockets[] = {-1, -1};
   const char *new_cwd;
   uid_t ns_uid;
   gid_t ns_gid;
@@ -3322,6 +3499,9 @@ main (int    argc,
   if (opt_as_pid_1 && lock_files != NULL)
     die ("Specifying --as-pid-1 and --lock-file is not permitted");
 
+  if (opt_as_pid_1 && opt_control_socket != -1)
+    die ("Specifying --as-pid-1 and --control-socket is not permitted");
+
   /* We need to read stuff from proc during the pivot_root dance, etc.
      Lets keep a fd to it open */
   proc_fd = TEMP_FAILURE_RETRY (open ("/proc", O_PATH));
@@ -3410,6 +3590,11 @@ main (int    argc,
       create_pid_socketpair (intermediate_pids_sockets);
     }
 
+  if (opt_control_socket != -1)
+    {
+      create_fd_socketpair(spawner_sockets);
+    }
+
   pid = raw_clone (clone_flags, NULL);
   if (pid == -1)
     {
@@ -3446,16 +3631,19 @@ main (int    argc,
 
       if (opt_control_socket != -1)
         {
-          create_fd_socketpair (handoff_mount_sockets);
-          run_control_broker(opt_control_socket, handoff_mount_sockets[0]);
-          run_attacher(pid, mount_ready_pipe[0], handoff_mount_sockets[1]);
-          /* Only the broker and attacher may hold these: otherwise neither
-             sees EOF when the other one exits. */
-          close (handoff_mount_sockets[0]);
-          close (handoff_mount_sockets[1]);
-          close (mount_ready_pipe[0]);
           close (mount_ready_pipe[1]);
+          close (spawner_sockets[1]);
+
+          create_fd_socketpair (handoff_mount_sockets);
+
+          run_control_broker(opt_control_socket, handoff_mount_sockets[0], spawner_sockets[0]);
           close (opt_control_socket);
+          close (handoff_mount_sockets[0]);
+          close (spawner_sockets[0]);
+
+          run_attacher(pid, mount_ready_pipe[0], handoff_mount_sockets[1]);
+          close (mount_ready_pipe[0]);
+          close (handoff_mount_sockets[1]);
         }
 
       /* Initial launched process, wait for pid 1 or exec:ed command to exit */
@@ -3862,6 +4050,13 @@ main (int    argc,
   /* Should be the last thing before execve() so that filters don't
    * need to handle anything above */
   seccomp_programs_apply ();
+
+  if (opt_control_socket != -1)
+    {
+      close (spawner_sockets[0]);
+      run_spawner (spawner_sockets[1]);
+      close (spawner_sockets[1]);
+    }
 
   if (setup_finished_pipe[1] != -1)
     {

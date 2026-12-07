@@ -1135,3 +1135,10 @@ mount_setattr_wrapper (int dirfd, const char *path, unsigned int flags,
   return -1;
 #endif
 }
+
+void
+close_fds (int fds[], int max_fds)
+{
+  for (int i = 0; i < max_fds && fds[i] != -1; i++)
+    close (fds[i]);
+}

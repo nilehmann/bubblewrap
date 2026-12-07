@@ -9,6 +9,17 @@ Terminal 2 (inject):
     tests/mount-shell.py ro-bind ~/project /project
     tests/mount-shell.py bind /tmp/scratch /scratch
 
+Run a program in the sandbox (sends "exec\0CWD\0FIELD...\0": CWD is our
+current directory, FIELDs are sent verbatim). Each --fd N attaches our fd N, in order, and the write end of a
+notify pipe is always attached last. We wait for the spawner to
+write "exited\0CODE\0" or "killed\0SIGNAL\0" to the pipe and close it, and
+exit with CODE, or 128+SIGNAL:
+    tests/mount-shell.py exec htop                              # notify fd only
+    tests/mount-shell.py exec --fd 0 --fd 1 --fd 2 -- htop      # this terminal
+When fd 0 is attached and is a terminal we lead the session of, we let go of
+it first, so the program can make it its controlling terminal: run this as
+the command of a new pane or window for that.
+
 Malformed requests (sent verbatim, no validation):
     tests/mount-shell.py raw 'bind\0relative\0/x\0'   # backslash escapes: \0 \xff \n ...
     tests/mount-shell.py raw 'bogus'                   # no NUL terminator
@@ -50,13 +61,41 @@ DEFAULT_ARGS = [
 ]
 
 
-def recv_packet(sock):
-    """Receive one whole SOCK_SEQPACKET message, whatever its size."""
+MAX_FDS = 4  # an exec request carries stdin, stdout and stderr, then a notify pipe
+
+
+def next_packet_size(sock):
     # block until a message (or EOF) is queued, then ask its exact size:
     # on AF_UNIX non-stream sockets FIONREAD reports the next message's length
     select.select([sock], [], [])
-    size = struct.unpack("i", fcntl.ioctl(sock, termios.FIONREAD, b"\0" * 4))[0]
-    return sock.recv(max(size, 1))
+    return struct.unpack("i", fcntl.ioctl(sock, termios.FIONREAD, b"\0" * 4))[0]
+
+
+def recv_packet(sock):
+    """Receive one whole SOCK_SEQPACKET message, whatever its size."""
+    return sock.recv(max(next_packet_size(sock), 1))
+
+
+def recv_packet_fds(sock):
+    """Like recv_packet, also returning the fds attached to the message."""
+    data, fds, flags, _ = socket.recv_fds(sock, max(next_packet_size(sock), 1), MAX_FDS)
+    if flags & socket.MSG_CTRUNC:
+        for fd in fds:
+            os.close(fd)
+        raise OSError("too many fds attached to a message")
+    return data, fds
+
+
+def send_packet_fds(sock, data, fds):
+    """Send DATA with FDS attached, then close our copies of FDS."""
+    try:
+        if fds:
+            socket.send_fds(sock, [data], fds)
+        else:
+            sock.send(data)
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def peer_closed(sock):
@@ -67,21 +106,25 @@ def peer_closed(sock):
 
 
 def forward(listener, server, lock):
-    """Relay each control connection's request to bwrap and pass back the reply."""
+    """Relay each control connection's request to bwrap and pass back the reply,
+    with any fds attached to either."""
     while True:
         conn, _ = listener.accept()
         with conn:
             try:
-                request = recv_packet(conn)
+                request, fds = recv_packet_fds(conn)
                 # a zero-length read is either an empty message or a client that
                 # connected and closed (e.g. the in-use probe); only relay the former
-                if not request and peer_closed(conn):
+                if not request and not fds and peer_closed(conn):
                     continue
                 with lock:
-                    server.send(request)
-                    reply = recv_packet(server)
+                    send_packet_fds(server, request, fds)
+                    reply, reply_fds = recv_packet_fds(server)
                 if reply:
-                    conn.send(reply)
+                    send_packet_fds(conn, reply, reply_fds)
+                else:
+                    for fd in reply_fds:
+                        os.close(fd)
                 # empty reply: mount server is gone; closing conn tells the client
             except OSError as e:
                 print(f"[mount-shell] relay error: {e}", file=sys.stderr)
@@ -112,7 +155,7 @@ def run(bwrap_args):
 
     threading.Thread(target=forward, args=(listener, parent, threading.Lock()),
                      daemon=True).start()
-    print(f"[mount-shell] inject with: {sys.argv[0]} ro-bind|bind SRC DEST"
+    print(f"[mount-shell] inject with: {sys.argv[0]} ro-bind|bind SRC DEST, or exec CMD..."
           f"  (control socket {CTL})", file=sys.stderr)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C is for the sandboxed shell
@@ -152,6 +195,75 @@ def inject(cmd, src, dest):
         sys.exit(f"malformed reply: {parts!r}")
 
 
+def give_up_terminal():
+    """If we lead the session that owns our terminal, detach the session from it,
+    so the sandboxed program can make it its controlling terminal."""
+    if os.getsid(0) != os.getpid() or not os.isatty(0):
+        print("[mount-shell] not the terminal's session leader: the program gets "
+              "the terminal's fds but cannot make it its controlling terminal",
+              file=sys.stderr)
+        return
+    # As session leader, TIOCNOTTY sends SIGHUP to the foreground group: us.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    fcntl.ioctl(0, termios.TIOCNOTTY)
+
+
+def wait_exit(fd):
+    """Read the spawner's notice from the notify pipe until EOF; return the
+    exit code to use: CODE for "exited\0CODE\0", 128+SIGNAL for "killed"."""
+    notice = b""
+    while chunk := os.read(fd, 64):
+        notice += chunk
+    os.close(fd)
+    match notice.split(b"\0")[:-1]:
+        case [b"exited", code] if code.isdigit():
+            return int(code)
+        case [b"killed", sig] if sig.isdigit():
+            name = signal.strsignal(int(sig)) or f"signal {int(sig)}"
+            print(f"[mount-shell] killed: {name}", file=sys.stderr)
+            return 128 + int(sig)
+        case []:
+            sys.exit("no exit notice: the spawner closed the pipe without one")
+        case parts:
+            sys.exit(f"malformed exit notice: {parts!r}")
+
+
+def exec_(args):
+    """Ask the sandbox to run FIELDS, attaching a notify pipe and the fds given
+    with --fd, then wait for the program to finish and exit with its status."""
+    usage = "usage: exec [--fd N]... [--] FIELD..."
+    fds = []
+    while args[:1] == ["--fd"]:
+        if len(args) < 2 or not args[1].isdigit():
+            sys.exit(usage)
+        fds.append(int(args[1]))
+        args = args[2:]
+    fields = args[1:] if args[:1] == ["--"] else args
+    if not fields:
+        sys.exit(usage)
+    request = b"\0".join(os.fsencode(f) for f in ["exec", os.getcwd(), *fields]) + b"\0"
+
+    sock = connect()
+    if 0 in fds:
+        give_up_terminal()
+    notify_r, notify_w = os.pipe()
+    try:
+        socket.send_fds(sock, [request], [*fds, notify_w])
+    finally:
+        os.close(notify_w)  # the spawner holds the only write end: EOF when it closes
+    parts = recv_packet(sock).split(b"\0")[:-1]
+
+    if parts == [b"ok"]:
+        sys.exit(wait_exit(notify_r))
+    os.close(notify_r)
+    if len(parts) == 3 and parts[0] == b"error":
+        sys.exit(f"exec {' '.join(fields)}: {parts[2].decode(errors='replace')} "
+                 f"(errno {parts[1].decode()})")
+    if not parts:
+        sys.exit("no reply: the control server is not running (sandbox exited?)")
+    sys.exit(f"malformed reply: {parts!r}")
+
+
 def raw(args):
     """Send an arbitrary, unvalidated request and dump the reply."""
     if args[:1] == ["-f"] and len(args) == 2:
@@ -186,6 +298,8 @@ def main():
         run(rest or DEFAULT_ARGS)
     elif len(args) == 3 and args[0] in ("bind", "ro-bind"):
         inject(*args)
+    elif args[:1] == ["exec"]:
+        exec_(args[1:])
     elif args[:1] == ["raw"]:
         raw(args[1:])
     else:

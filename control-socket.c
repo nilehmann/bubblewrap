@@ -42,27 +42,25 @@ static const struct {
   { "exec",    ACTION_EXEC },
 };
 
-/* Split a message of NUL-terminated fields. Returns the number of fields
-   (only the first MAX are stored in RES), or -1 if the message is empty or
-   not NUL-terminated. */
+/* Split BUF into its NUL-terminated fields, storing them in RES followed by
+   a NULL. Returns the number of fields, or -1 if there are more than MAX - 1
+   (no room left for the NULL). */
 static int
 split_args (char *buf, int n, char **res, int max)
 {
-  if (n <= 0 || buf[n - 1] != '\0')
-    return -1;
-
   int count = 0;
   char *start = buf;
   for (int i = 0; i < n; ++i)
     {
       if (buf[i] == '\0')
         {
-          if (count < max)
-            res[count] = start;
-          count++;
+          if (count == max - 1)
+            return -1;
+          res[count++] = start;
           start = buf + i + 1;
         }
     }
+  res[count] = NULL;
   return count;
 }
 
@@ -85,7 +83,7 @@ required_args (Action action)
     {
       case ACTION_BIND:
       case ACTION_RO_BIND:
-        return 3;
+        return 2;
       case ACTION_EXEC:
       default:
         return 2;
@@ -95,20 +93,22 @@ required_args (Action action)
 bool
 parse_control_message (void *buf, size_t len, ControlMessage *out)
 {
-  int n = split_args(buf, len, out->argv, sizeof out->argv);
-  if (n == -1)
+  int n = split_args(buf, len, out->argv, CONTROL_MAX_ARGS);
+  if (n <= 0)
     return false;
-  out->argc = (size_t) n;
   if (!parse_action(out->argv[0], &out->action))
     return false;
-  if (out->argc < required_args(out->action))
+  if ((size_t) n < 1 + required_args(out->action))
     return false;
 
   return true;
 }
 
-/* Send DEST and the fd SRC as one message. Returns -1 with errno set on
-   failure (e.g. EPIPE if the peer exited; never raises SIGPIPE). */
+/* Receive one message into BUF and the fds attached to it, up to MAX_FDS,
+   into FDS; slots without an fd are left as they are, so fill FDS with -1
+   first. Returns the message length, 0 if the peer hung up (or sent an empty
+   message), -1 on error (errno set), or -2 if the message or its fds were
+   truncated: no fds are returned then. */
 ssize_t
 read_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds)
 {
@@ -127,21 +127,62 @@ read_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds
   if (len == -1)
     return -1;
 
-  if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
-    return -2;
-
-  int i = 0;
   struct cmsghdr *cmsg;
   for (cmsg = CMSG_FIRSTHDR (&msg); cmsg; cmsg = CMSG_NXTHDR (&msg, cmsg))
     {
-      if (i < max_fds &&
-          cmsg->cmsg_level == SOL_SOCKET &&
+      if (cmsg->cmsg_level == SOL_SOCKET &&
           cmsg->cmsg_type == SCM_RIGHTS &&
-          cmsg->cmsg_len == CMSG_LEN (sizeof (int)))
-        memcpy (&fds[i++], CMSG_DATA (cmsg), sizeof (int));
+          cmsg->cmsg_len <= CMSG_LEN (max_fds * sizeof (int)))
+      {
+        memcpy (fds, CMSG_DATA (cmsg), cmsg->cmsg_len - CMSG_LEN (0));
+        break;
+      }
+    }
+
+  if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+    {
+      for (int i = 0; i < max_fds && fds[i] != -1; i++)
+        {
+          close (fds[i]);
+          fds[i] = -1;
+        }
+      return -2;
     }
 
   return len;
+}
+
+/* Send BUF as one message with the fds in FDS attached: up to MAX_FDS of
+   them, stopping at the first -1. Our copies of the fds stay open. Returns -1
+   with errno set on failure (e.g. EPIPE if the peer exited; never raises
+   SIGPIPE). */
+ssize_t
+send_control_message (int sockfd, void *buf, size_t len, int fds[], int max_fds)
+{
+  int fds_len = 0;
+  while (fds_len < max_fds && fds[fds_len] != -1) fds_len++;
+  if (fds_len == 0)
+    return TEMP_FAILURE_RETRY( send (sockfd, buf, len, MSG_NOSIGNAL));
+
+
+  const ssize_t control_len_snd = CMSG_SPACE(sizeof(int) * fds_len);
+  _Alignas(struct cmsghdr) char control_buf_snd[control_len_snd];
+
+  struct iovec iov = { .iov_base = buf, .iov_len = len };
+  struct msghdr msg = {
+    .msg_iov = &iov,
+    .msg_iovlen = 1,
+    .msg_control = control_buf_snd,
+    .msg_controllen = control_len_snd,
+  };
+
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR (&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN (fds_len * sizeof (int));
+  memcpy (CMSG_DATA (cmsg), fds, fds_len * sizeof (int));
+
+  return TEMP_FAILURE_RETRY (sendmsg (sockfd, &msg, MSG_NOSIGNAL));
 }
 
 /* Send DEST and the fd SRC as one message. Returns -1 with errno set on
