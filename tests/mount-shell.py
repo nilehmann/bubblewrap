@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manually inject mounts into a running bwrap sandbox via --mount-socket.
+"""Manually inject mounts into a running bwrap sandbox via --control-socket.
 
 Terminal 1 (sandbox):
     tests/mount-shell.py run                       # bash with a minimal default sandbox
@@ -106,7 +106,7 @@ def run(bwrap_args):
 
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     proc = subprocess.Popen(
-        [BWRAP, "--mount-socket", str(child.fileno())] + bwrap_args,
+        [BWRAP, "--control-socket", str(child.fileno())] + bwrap_args,
         pass_fds=[child.fileno()])
     child.close()
 

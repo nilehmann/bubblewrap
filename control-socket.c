@@ -33,6 +33,117 @@ create_fd_socketpair (int sockets[2])
     die_with_error ("Can't create mount handoff socket");
 }
 
+static const struct {
+  const char  *name;
+  Action  type;
+} request_types[] = {
+  { "ro-bind", ACTION_RO_BIND },
+  { "bind",    ACTION_BIND },
+  { "exec",    ACTION_EXEC },
+};
+
+/* Split a message of NUL-terminated fields. Returns the number of fields
+   (only the first MAX are stored in RES), or -1 if the message is empty or
+   not NUL-terminated. */
+static int
+split_args (char *buf, int n, char **res, int max)
+{
+  if (n <= 0 || buf[n - 1] != '\0')
+    return -1;
+
+  int count = 0;
+  char *start = buf;
+  for (int i = 0; i < n; ++i)
+    {
+      if (buf[i] == '\0')
+        {
+          if (count < max)
+            res[count] = start;
+          count++;
+          start = buf + i + 1;
+        }
+    }
+  return count;
+}
+
+static bool
+parse_action (const char *name, Action *out)
+{
+  for (size_t i = 0; i < N_ELEMENTS (request_types); i++)
+    if (strcmp (name, request_types[i].name) == 0)
+      {
+        *out = request_types[i].type;
+        return true;
+      }
+  return 0;
+}
+
+static size_t
+required_args (Action action)
+{
+  switch (action)
+    {
+      case ACTION_BIND:
+      case ACTION_RO_BIND:
+        return 3;
+      case ACTION_EXEC:
+      default:
+        return 2;
+    }
+}
+
+bool
+parse_control_message (void *buf, size_t len, ControlMessage *out)
+{
+  int n = split_args(buf, len, out->argv, sizeof out->argv);
+  if (n == -1)
+    return false;
+  out->argc = (size_t) n;
+  if (!parse_action(out->argv[0], &out->action))
+    return false;
+  if (out->argc < required_args(out->action))
+    return false;
+
+  return true;
+}
+
+/* Send DEST and the fd SRC as one message. Returns -1 with errno set on
+   failure (e.g. EPIPE if the peer exited; never raises SIGPIPE). */
+ssize_t
+read_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds)
+{
+  const ssize_t control_len_rcv = CMSG_SPACE(sizeof(int) * max_fds);
+  _Alignas(struct cmsghdr) char control_buf_rcv[control_len_rcv];
+
+  struct iovec iov = { .iov_base = buf, .iov_len = size };
+  struct msghdr msg = {
+    .msg_iov = &iov,
+    .msg_iovlen = 1,
+    .msg_control = control_buf_rcv,
+    .msg_controllen = control_len_rcv,
+  };
+
+  ssize_t len = TEMP_FAILURE_RETRY (recvmsg (sockfd, &msg, MSG_CMSG_CLOEXEC));
+  if (len == -1)
+    return -1;
+
+  if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+    return -2;
+
+  int i = 0;
+  struct cmsghdr *cmsg;
+  for (cmsg = CMSG_FIRSTHDR (&msg); cmsg; cmsg = CMSG_NXTHDR (&msg, cmsg))
+    {
+      if (i < max_fds &&
+          cmsg->cmsg_level == SOL_SOCKET &&
+          cmsg->cmsg_type == SCM_RIGHTS &&
+          cmsg->cmsg_len == CMSG_LEN (sizeof (int)))
+        memcpy (&fds[i++], CMSG_DATA (cmsg), sizeof (int));
+    }
+
+  return len;
+}
+
 /* Send DEST and the fd SRC as one message. Returns -1 with errno set on
    failure (e.g. EPIPE if the peer exited; never raises SIGPIPE). */
 int

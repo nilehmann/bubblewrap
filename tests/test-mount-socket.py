@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual test for bwrap --mount-socket.
+"""Manual test for bwrap --control-socket.
 
 Usage: tests/test-mount-socket.py [path/to/bwrap]   (default: _build/bwrap)
 
@@ -86,7 +86,7 @@ def test_no_host_escape_with_caps(host):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     proc = subprocess.Popen(
         [BWRAP,
-         "--mount-socket", str(child.fileno()),
+         "--control-socket", str(child.fileno()),
          "--ro-bind", "/usr", "/usr",
          "--symlink", "usr/bin", "/bin",
          "--symlink", "usr/lib", "/lib64",
@@ -213,7 +213,7 @@ def test_no_ptrace_into_host_namespaces(host):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     proc = subprocess.Popen(
         [BWRAP,
-         "--mount-socket", str(child.fileno()),
+         "--control-socket", str(child.fileno()),
          "--ro-bind", "/usr", "/usr",
          "--symlink", "usr/bin", "/bin",
          "--symlink", "usr/lib", "/lib64",
@@ -266,7 +266,7 @@ def main():
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     proc = subprocess.Popen(
         [BWRAP,
-         "--mount-socket", str(child.fileno()),
+         "--control-socket", str(child.fileno()),
          "--ro-bind", "/usr", "/usr",
          "--symlink", "usr/bin", "/bin",
          "--symlink", "usr/lib", "/lib64",

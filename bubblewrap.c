@@ -19,6 +19,7 @@
 
 #include "config.h"
 
+#include <asm-generic/errno.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/mount.h>
@@ -2911,31 +2912,6 @@ namespace_ids_write (int    fd,
 }
 
 
-/* Split a message of NUL-terminated fields. Returns the number of fields
-   (only the first MAX are stored in RES), or -1 if the message is empty or
-   not NUL-terminated. */
-static int
-split_message (char *buf, int n, char **res, int max)
-{
-  if (n <= 0 || buf[n - 1] != '\0')
-    return -1;
-
-  int count = 0;
-  char *start = buf;
-  for (int i = 0; i < n; ++i)
-    {
-      if (buf[i] == '\0')
-        {
-          if (count < max)
-            res[count] = start;
-          count++;
-          start = buf + i + 1;
-        }
-    }
-  return count;
-}
-
-
 static void
 send_reply_error (int sock, int err, const char *what)
 {
@@ -2971,19 +2947,12 @@ peer_hung_up (int sock)
 }
 
 static void
-handle_message (int mount_sock, int handoff_sock, char *message[])
+start_mount_handoff (int mount_sock,
+                     int handoff_sock,
+                     bool readonly,
+                     const char *src,
+                     const char *dest)
 {
-  bool readonly;
-  if (strcmp (message[0], "ro-bind") == 0)
-    readonly = true;
-  else if (strcmp (message[0], "bind") == 0)
-    readonly = false;
-  else
-    return send_reply_error (mount_sock, EBADMSG, "invalid action");
-
-  const char *src = message[1];
-  const char *dest = message[2];
-
   struct mount_attr attr = {
     .attr_clr = 0,
     .attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | (readonly ? MOUNT_ATTR_RDONLY : 0),
@@ -3138,11 +3107,8 @@ run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
   _exit (0);
 }
 
-/* Fork the broker: it validates client requests and opens the source trees
-   from a user namespace of its own, a sibling of the sandbox's, so no
-   capability the sandbox may hold reaches this view of the host. */
 static void
-run_mount_broker (int control_sock, int handoff_sock)
+run_control_broker (int control_sock, int handoff_sock)
 {
   pid_t parent_pid = getpid ();
   pid_t pid = fork ();
@@ -3165,31 +3131,38 @@ run_mount_broker (int control_sock, int handoff_sock)
 
   for (;;)
     {
-      char buf[MOUNT_REQUEST_MAX];
-      ssize_t n = TEMP_FAILURE_RETRY (recv (control_sock, buf, sizeof buf, MSG_TRUNC));
-      if (n < 0)
-        die_with_error ("recv on mount socket");
-      if (n == 0)
+      char buf[CONTROL_REQUEST_MAX];
+      int fds[3];
+      ssize_t n = read_control_message (control_sock, buf, sizeof buf, fds, sizeof fds);
+      if (n == -1)
+        break;
+      if (n == 0 || n == -2)
         {
           if (peer_hung_up (control_sock))
             break;
-          send_reply_error (control_sock, EBADMSG, "empty message");
+          send_reply_error (control_sock, EBADMSG, n == 0 ? "empty message" : "message truncated");
           continue;
         }
-      if ((size_t) n > sizeof buf)
+      ControlMessage message;
+      if (!parse_control_message(buf, n, &message))
         {
-          send_reply_error (control_sock, ENAMETOOLONG, "message too long");
+          send_reply_error (control_sock, EBADMSG, "failed to parse message");
           continue;
         }
 
-      char *message[3];
-      if (split_message (buf, n, message, 3) != 3)
+      switch (message.action)
         {
-          send_reply_error (control_sock, EBADMSG, "invalid message");
-          continue;
+          case ACTION_BIND:
+            start_mount_handoff (control_sock, handoff_sock, false, message.argv[1], message.argv[2]);
+            break;
+          case ACTION_RO_BIND:
+            start_mount_handoff (control_sock, handoff_sock, true, message.argv[1], message.argv[2]);
+            break;
+          case ACTION_EXEC:
+          default:
+            break;
         }
 
-      handle_message (control_sock, handoff_sock, message);
     }
   _exit (0);
 }
@@ -3474,7 +3447,7 @@ main (int    argc,
       if (opt_control_socket != -1)
         {
           create_fd_socketpair (handoff_mount_sockets);
-          run_mount_broker(opt_control_socket, handoff_mount_sockets[0]);
+          run_control_broker(opt_control_socket, handoff_mount_sockets[0]);
           run_attacher(pid, mount_ready_pipe[0], handoff_mount_sockets[1]);
           /* Only the broker and attacher may hold these: otherwise neither
              sees EOF when the other one exits. */

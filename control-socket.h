@@ -23,6 +23,24 @@
 
 #include "utils.h"
 
+#define CONTROL_REQUEST_MAX 4096
+#define CONTROL_MAX_ARGS 10
+
+typedef enum {
+  ACTION_RO_BIND,
+  ACTION_BIND,
+  ACTION_EXEC,
+} Action;
+
+
+typedef struct {
+  Action action;
+  char *argv[CONTROL_MAX_ARGS];
+  size_t argc;
+} ControlMessage;
+
+bool  parse_control_message(void *buf, size_t len, ControlMessage *out);
+ssize_t read_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds);
 void  create_fd_socketpair (int sockets[2]);
 int   send_mount_request (int         sockfd,
                           int         src,
