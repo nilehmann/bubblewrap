@@ -28,7 +28,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
 #include <syslog.h>
 #include <unistd.h>
 #include <sys/types.h>
@@ -142,14 +141,6 @@ int   get_file_mode (int fd);
 int   mkdir_with_parents (const char *pathname,
                           mode_t      mode,
                           bool        create_last);
-void  create_fd_socketpair (int sockets[2]);
-int   send_mount_request (int         sockfd,
-                          int         src,
-                          const char *dest);
-int   read_mount_request (int    sockfd,
-                          char  *buf,
-                          size_t size,
-                          int   *len);
 void create_pid_socketpair (int sockets[2]);
 void send_pid_on_socket (int socket);
 int  read_pid_from_socket (int socket);
@@ -329,6 +320,3 @@ struct mount_attr
 
 int mount_setattr_wrapper (int dirfd, const char *path, unsigned int flags,
                            struct mount_attr *attr, size_t size);
-
-int open_tree_attr (int dirfd, const char *path, unsigned int flags,
-                    struct mount_attr *attr, size_t size);

@@ -125,6 +125,7 @@ bwrap = executable(
   [
     'bubblewrap.c',
     'bind-mount.c',
+    'control-socket.c',
     'network.c',
     'utils.c',
     'chroot_realpath.c',

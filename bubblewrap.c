@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include "utils.h"
+#include "control-socket.h"
 #include "network.h"
 #include "bind-mount.h"
 
