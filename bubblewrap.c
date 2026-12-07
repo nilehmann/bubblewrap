@@ -110,7 +110,7 @@ static int next_perms = -1;
 static size_t next_size_arg = 0;
 static int next_overlay_src_count = 0;
 static bool opt_not_a_security_boundary = false;
-static int opt_mount_socket = -1;
+static int opt_control_socket = -1;
 static int clone_flags;
 
 #define CAP_TO_MASK_0(x) (1L << ((x) & 31))
@@ -336,7 +336,7 @@ usage (int ecode, FILE *out)
            "    --unsetenv VAR               Unset an environment variable\n"
            "    --lock-file DEST             Take a lock on DEST while sandbox is running\n"
            "    --sync-fd FD                 Keep this fd open while sandbox is running\n"
-           "    --mount-socket FD            Socket for mount server\n"
+           "    --control-socket FD          Socket for the control server\n"
            "    --bind SRC DEST              Bind mount the host path SRC on DEST\n"
            "    --bind-try SRC DEST          Equal to --bind but ignores non-existent SRC\n"
            "    --dev-bind SRC DEST          Bind mount the host path SRC on DEST, allowing device access\n"
@@ -2032,19 +2032,19 @@ parse_args_recurse (int          *argcp,
           argv += 2;
           argc -= 2;
         }
-      else if (strcmp (arg, "--mount-socket") == 0)
+      else if (strcmp (arg, "--control-socket") == 0)
         {
           int the_fd;
           char *endptr;
 
           if (argc < 2)
-            die ("--mount-socket takes one argument");
+            die ("--control-socket takes one argument");
 
           the_fd = strtol (argv[1], &endptr, 10);
           if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
             die ("Invalid fd: %s", argv[1]);
 
-          opt_mount_socket = the_fd;
+          opt_control_socket = the_fd;
 
           argv += 1;
           argc -= 1;
@@ -3142,7 +3142,7 @@ run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
    from a user namespace of its own, a sibling of the sandbox's, so no
    capability the sandbox may hold reaches this view of the host. */
 static void
-run_mount_broker (int mount_sock, int handoff_sock)
+run_mount_broker (int control_sock, int handoff_sock)
 {
   pid_t parent_pid = getpid ();
   pid_t pid = fork ();
@@ -3157,7 +3157,7 @@ run_mount_broker (int mount_sock, int handoff_sock)
   if (parent_pid != getppid ())
     _exit (0);
 
-  int dont_close[] = { mount_sock, handoff_sock, -1 };
+  int dont_close[] = { control_sock, handoff_sock, -1 };
   fdwalk (close_extra_fds, dont_close);
 
   if (unshare (CLONE_NEWUSER | CLONE_NEWNS))
@@ -3166,30 +3166,30 @@ run_mount_broker (int mount_sock, int handoff_sock)
   for (;;)
     {
       char buf[MOUNT_REQUEST_MAX];
-      ssize_t n = TEMP_FAILURE_RETRY (recv (mount_sock, buf, sizeof buf, MSG_TRUNC));
+      ssize_t n = TEMP_FAILURE_RETRY (recv (control_sock, buf, sizeof buf, MSG_TRUNC));
       if (n < 0)
         die_with_error ("recv on mount socket");
       if (n == 0)
         {
-          if (peer_hung_up (mount_sock))
+          if (peer_hung_up (control_sock))
             break;
-          send_reply_error (mount_sock, EBADMSG, "empty message");
+          send_reply_error (control_sock, EBADMSG, "empty message");
           continue;
         }
       if ((size_t) n > sizeof buf)
         {
-          send_reply_error (mount_sock, ENAMETOOLONG, "message too long");
+          send_reply_error (control_sock, ENAMETOOLONG, "message too long");
           continue;
         }
 
       char *message[3];
       if (split_message (buf, n, message, 3) != 3)
         {
-          send_reply_error (mount_sock, EBADMSG, "invalid message");
+          send_reply_error (control_sock, EBADMSG, "invalid message");
           continue;
         }
 
-      handle_message (mount_sock, handoff_sock, message);
+      handle_message (control_sock, handoff_sock, message);
     }
   _exit (0);
 }
@@ -3418,7 +3418,7 @@ main (int    argc,
     }
 
 
-  if (opt_mount_socket != -1 && pipe2 (mount_ready_pipe, O_CLOEXEC) == -1)
+  if (opt_control_socket != -1 && pipe2 (mount_ready_pipe, O_CLOEXEC) == -1)
     die_with_error ("pipe2()");
 
   /* Switch to the custom user ns before the clone, gets us privs in that ns (assuming its a child of the current and thus allowed) */
@@ -3471,10 +3471,10 @@ main (int    argc,
       /* Discover namespace ids before we drop privileges */
       namespace_ids_read (pid);
 
-      if (opt_mount_socket != -1)
+      if (opt_control_socket != -1)
         {
           create_fd_socketpair (handoff_mount_sockets);
-          run_mount_broker(opt_mount_socket, handoff_mount_sockets[0]);
+          run_mount_broker(opt_control_socket, handoff_mount_sockets[0]);
           run_attacher(pid, mount_ready_pipe[0], handoff_mount_sockets[1]);
           /* Only the broker and attacher may hold these: otherwise neither
              sees EOF when the other one exits. */
@@ -3482,7 +3482,7 @@ main (int    argc,
           close (handoff_mount_sockets[1]);
           close (mount_ready_pipe[0]);
           close (mount_ready_pipe[1]);
-          close (opt_mount_socket);
+          close (opt_control_socket);
         }
 
       /* Initial launched process, wait for pid 1 or exec:ed command to exit */
@@ -3529,8 +3529,8 @@ main (int    argc,
     }
 
   /* Don't leak socket into the sandbox */
-  if (opt_mount_socket != -1)
-    close (opt_mount_socket);
+  if (opt_control_socket != -1)
+    close (opt_control_socket);
 
   if (opt_pidns_fd != -1)
     {
