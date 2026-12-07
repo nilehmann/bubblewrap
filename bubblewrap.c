@@ -19,6 +19,7 @@
 
 #include "config.h"
 
+#include <asm-generic/errno-base.h>
 #include <asm-generic/errno.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -397,7 +398,7 @@ handle_die_with_parent (void)
  * exit now.
  */
 static void
-die_with_parent (pid_t parent)
+kill_on_parent_death (pid_t parent)
 {
   if (prctl (PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
     die_with_error ("prctl");
@@ -2925,7 +2926,7 @@ namespace_ids_write (int    fd,
 
 
 static void
-send_reply_error (int sock, int err, const char *what)
+reply_error (int sock, int err, const char *what)
 {
   char buf[ERROR_BUF_SIZE];
   int len = snprintf (buf, sizeof buf, "error%c%d%c%s: %s%c",
@@ -2943,27 +2944,39 @@ send_reply_error (int sock, int err, const char *what)
 }
 
 static void
-send_reply_ok (int sock)
+reply_ok (int sock)
 {
   static const char ok[] = "ok";
   (void) TEMP_FAILURE_RETRY (send (sock, ok, sizeof ok, MSG_NOSIGNAL));
 }
 
+/* Write "EVENT\0VALUE\0" to a spawned program's notify pipe. A single write
+   of less than PIPE_BUF bytes, so notices never interleave. */
 static void
-notify_child (int notify_fd, int status)
+notify (int notify_fd, const char *event, int value)
 {
   char msg[32];
-  int len;
-
-  if (WIFEXITED (status))
-    len = snprintf (msg, sizeof msg, "exited%c%d%c", '\0', WEXITSTATUS (status), '\0');
-  else if (WIFSIGNALED (status))
-    len = snprintf (msg, sizeof msg, "killed%c%d%c", '\0', WTERMSIG (status), '\0');
-  else
-    len = -1;  /* stopped/continued: not reported without WUNTRACED/WCONTINUED */
+  int len = snprintf (msg, sizeof msg, "%s%c%d%c", event, '\0', value, '\0');
 
   if (len > 0 && (size_t) len < sizeof msg)
     (void) TEMP_FAILURE_RETRY (write (notify_fd, msg, len));
+}
+
+/* "started\0PID\0", with the pid as seen inside the sandbox */
+static void
+notify_started (int notify_fd, pid_t pid)
+{
+  notify (notify_fd, "started", pid);
+}
+
+static void
+notify_exited (int notify_fd, int status)
+{
+  if (WIFEXITED (status))
+    notify (notify_fd, "exited", WEXITSTATUS (status));
+  else if (WIFSIGNALED (status))
+    notify (notify_fd, "killed", WTERMSIG (status));
+  /* stopped/continued: not reported without WUNTRACED/WCONTINUED */
 }
 
 /* A zero-length read on a SOCK_SEQPACKET socket is either an empty message
@@ -2976,11 +2989,11 @@ peer_hung_up (int sock)
 }
 
 static void
-start_mount_handoff (int mount_sock,
-                     int handoff_sock,
-                     bool readonly,
-                     const char *src,
-                     const char *dest)
+forward_mount_request (int control_sock,
+                       int handoff_sock,
+                       bool readonly,
+                       const char *src,
+                       const char *dest)
 {
   struct mount_attr attr = {
     .attr_clr = 0,
@@ -2991,19 +3004,19 @@ start_mount_handoff (int mount_sock,
                                       OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC,
                                       &attr, sizeof attr);
   if (fd == -1)
-    return send_reply_error (mount_sock, errno, "open_tree_attr");
+    return reply_error (control_sock, errno, "open_tree_attr");
 
-  if (send_mount_request (handoff_sock, fd, dest) < 0)
-    return send_reply_error (mount_sock, errno, "send to attacher");
+  if (send_mount_handoff (handoff_sock, fd, dest) < 0)
+    return reply_error (control_sock, errno, "send to attacher");
 
   char buf[ERROR_BUF_SIZE];
   ssize_t n = TEMP_FAILURE_RETRY (recv (handoff_sock, buf, sizeof buf, 0));
   if (n < 0)
-    return send_reply_error (mount_sock, errno, "recv from attacher");
+    return reply_error (control_sock, errno, "recv from attacher");
   if (n == 0)
-    return send_reply_error (mount_sock, EPIPE, "attacher exited");
+    return reply_error (control_sock, EPIPE, "attacher exited");
 
-  (void) TEMP_FAILURE_RETRY (send (mount_sock, buf, n, MSG_NOSIGNAL));
+  (void) TEMP_FAILURE_RETRY (send (control_sock, buf, n, MSG_NOSIGNAL));
 }
 
 /* Make the attacher non-dumpable and keep only CAP_SYS_ADMIN (for move_mount).
@@ -3031,7 +3044,7 @@ harden_attacher (void)
    unshared) and attaches the detached mount trees the broker sends it. It
    stays in the host pid namespace, out of the sandbox's reach. */
 static void
-run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
+start_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
 {
   cleanup_fd int sandbox_pidfd = pidfd_open(sandbox_pid, 0);
   if (sandbox_pidfd == -1)
@@ -3054,7 +3067,7 @@ run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
   if (pid > 0)
     return;
 
-  die_with_parent (parent_pid);
+  kill_on_parent_death (parent_pid);
 
   /* sandbox_user_ns last: it is -1 without --unshare-user, which ends the list */
   int dont_close[] = { handoff_sock, mount_ready_pipe, sandbox_pidfd, sandbox_user_ns, -1 };
@@ -3087,21 +3100,21 @@ run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
       char dest[PATH_MAX];
       int len;
 
-      cleanup_fd int src_fd = read_mount_request (handoff_sock, dest, sizeof dest, &len);
+      cleanup_fd int src_fd = recv_mount_handoff (handoff_sock, dest, sizeof dest, &len);
       if (len == 0)
         break;  /* broker exited */
       if (len < 0)
         die_with_error ("recv on handoff socket");
       if (src_fd < 0 || dest[len - 1] != '\0')
         {
-          send_reply_error (handoff_sock, EPROTO, "malformed request from broker");
+          reply_error (handoff_sock, EPROTO, "malformed request from broker");
           continue;
         }
 
       struct stat sbuf;
       if (fstat (src_fd, &sbuf) == -1)
         {
-          send_reply_error (handoff_sock, errno, "fstat");
+          reply_error (handoff_sock, errno, "fstat");
           continue;
         }
 
@@ -3111,30 +3124,30 @@ run_attacher (pid_t sandbox_pid, int mount_ready_pipe, int handoff_sock)
       cleanup_fd int dest_parent_fd = ensure_parents_at_root ("/", dest, 0755, &name);
       if (dest_parent_fd < 0)
         {
-          send_reply_error (handoff_sock, errno, "ensure_parents_at_root");
+          reply_error (handoff_sock, errno, "ensure_parents_at_root");
           continue;
         }
 
       cleanup_fd int dst_fd = ensure_node_at (dest_parent_fd, name, node_type, -1, 0);
       if (dst_fd == -1)
         {
-          send_reply_error (handoff_sock, errno, "ensure_node_at");
+          reply_error (handoff_sock, errno, "ensure_node_at");
           continue;
         }
 
       if (move_mount (src_fd, "", dst_fd, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) == -1)
         {
-          send_reply_error (handoff_sock, errno, "move_mount");
+          reply_error (handoff_sock, errno, "move_mount");
           continue;
         }
 
-      send_reply_ok (handoff_sock);
+      reply_ok (handoff_sock);
     }
   _exit (0);
 }
 
 static void
-run_spawner (int sockfd)
+start_spawner (int sockfd)
 {
   /* With CLONE_PARENT the spawner gets our parent, not us, as its parent */
   pid_t parent_pid = getppid ();
@@ -3144,7 +3157,13 @@ run_spawner (int sockfd)
   if (pid > 0)
     return;
 
-  die_with_parent (parent_pid);
+  /* It shares the sandbox's namespaces and uid, and holds the fds clients
+     pass for programs: keep the sandbox from ptracing it or reading them
+     through /proc. Programs become dumpable again when they exec. */
+  if (prctl (PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+    die_with_error ("prctl(PR_SET_DUMPABLE)");
+
+  kill_on_parent_death (parent_pid);
   pid_t spawner_pid = getpid ();
 
   if (setsid() == -1)
@@ -3183,18 +3202,15 @@ run_spawner (int sockfd)
       if (TEMP_FAILURE_RETRY (poll (poll_fds, N_ELEMENTS (poll_fds), -1)) == -1)
         die_with_error ("poll()");
 
-      if (poll_fds[0].revents & POLLHUP)
-        break;
-
-      if (poll_fds[0].revents & POLLIN)
+      if (poll_fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
         {
           char buf[CONTROL_REQUEST_MAX];
           int fds[] = {-1, -1, -1, -1};
-          ssize_t n = read_control_message (sockfd, buf, sizeof buf, fds, 4);
+          ssize_t n = recv_control_message (sockfd, buf, sizeof buf, fds, 4);
           if (n == 0 || n == -1)
             break;  /* the broker hung up, or the socket failed */
           if (n == -2)
-            continue;  /* truncated: read_control_message closed its fds */
+            continue;  /* truncated: recv_control_message closed its fds */
 
           ControlMessage message;
           if (!parse_control_message(buf, n, &message) || message.action != ACTION_EXEC)
@@ -3220,7 +3236,7 @@ run_spawner (int sockfd)
           if (child_pid == 0)
             {
               if (opt_die_with_parent)
-                die_with_parent (spawner_pid);
+                kill_on_parent_death (spawner_pid);
               if (signal (SIGPIPE, SIG_DFL) == SIG_ERR)
                 die_with_error ("signal SIGPIPE");
               if (sigprocmask (SIG_SETMASK, &old_mask, NULL) == -1)
@@ -3232,18 +3248,23 @@ run_spawner (int sockfd)
                   die_with_error ("dup2");
                 close(fds[i]);
               }
-              if (ioctl (0, TIOCSCTTY, 0) == -1)
+              if (ioctl (0, TIOCSCTTY, 0) == -1 && errno != ENOTTY)
                 die_with_error ("ioctl");
               chdir(message.argv[1]);
               execvp(message.argv[2], message.argv + 2);
+              /* The shell's codes: 127 not found, 126 found but not run */
+              int exec_errno = errno;
               perror ("execvp()");
-              _exit (1);
+              _exit (exec_errno == ENOENT ? 127 : 126);
             }
           if (child_pid > 0)
             {
               children[child_i].pid = child_pid;
               children[child_i].notify_fd = fds[3];
               close_fds(fds, 3);
+              /* Before any reaping below, so it always precedes the exit notice */
+              if (fds[3] != -1)
+                notify_started (fds[3], child_pid);
             }
           else
             {
@@ -3266,8 +3287,8 @@ run_spawner (int sockfd)
                   {
                     if (children[i].notify_fd != -1)
                       {
-                        notify_child(children[i].notify_fd, status);
-                        close(children[i].notify_fd);
+                        notify_exited (children[i].notify_fd, status);
+                        close (children[i].notify_fd);
                       }
                     children[i].pid = 0;
                     break;
@@ -3280,7 +3301,7 @@ run_spawner (int sockfd)
 }
 
 static void
-run_control_broker (int control_sock, int handoff_sock, int spawner_sock)
+start_broker (int control_sock, int handoff_sock, int spawner_sock)
 {
   pid_t parent_pid = getpid ();
   pid_t pid = fork ();
@@ -3290,7 +3311,7 @@ run_control_broker (int control_sock, int handoff_sock, int spawner_sock)
   if (pid > 0)
     return;
 
-  die_with_parent (parent_pid);
+  kill_on_parent_death (parent_pid);
 
   int dont_close[] = { control_sock, handoff_sock, spawner_sock, -1 };
   fdwalk (close_extra_fds, dont_close);
@@ -3302,20 +3323,20 @@ run_control_broker (int control_sock, int handoff_sock, int spawner_sock)
     {
       char buf[CONTROL_REQUEST_MAX];
       int fds[] = {-1, -1, -1, -1};
-      ssize_t n = read_control_message (control_sock, buf, sizeof buf, fds, 4);
+      ssize_t n = recv_control_message (control_sock, buf, sizeof buf, fds, 4);
       if (n == -1)
         break;
       if (n == 0 || n == -2)
         {
           if (peer_hung_up (control_sock))
             break;
-          send_reply_error (control_sock, EBADMSG, n == 0 ? "empty message" : "message truncated");
+          reply_error (control_sock, EBADMSG, n == 0 ? "empty message" : "message truncated");
           continue;
         }
       ControlMessage message;
       if (!parse_control_message(buf, n, &message))
         {
-          send_reply_error (control_sock, EBADMSG, "failed to parse message");
+          reply_error (control_sock, EBADMSG, "failed to parse message");
           close_fds (fds, N_ELEMENTS (fds));
           continue;
         }
@@ -3323,16 +3344,16 @@ run_control_broker (int control_sock, int handoff_sock, int spawner_sock)
       switch (message.action)
         {
           case ACTION_BIND:
-            start_mount_handoff (control_sock, handoff_sock, false, message.argv[1], message.argv[2]);
+            forward_mount_request (control_sock, handoff_sock, false, message.argv[1], message.argv[2]);
             break;
           case ACTION_RO_BIND:
-            start_mount_handoff (control_sock, handoff_sock, true, message.argv[1], message.argv[2]);
+            forward_mount_request (control_sock, handoff_sock, true, message.argv[1], message.argv[2]);
             break;
           case ACTION_EXEC:
-            if (send_control_message(spawner_sock, buf, n, fds, 4) == -1)
-              send_reply_error(control_sock, errno, "spawner");
+            if (send_control_message (spawner_sock, buf, n, fds, 4) == -1)
+              reply_error (control_sock, errno, "spawner");
             else
-              send_reply_ok(control_sock);
+              reply_ok (control_sock);
             break;
           default:
             break;
@@ -3592,7 +3613,7 @@ main (int    argc,
 
   if (opt_control_socket != -1)
     {
-      create_fd_socketpair(spawner_sockets);
+      create_seqpacket_pair(spawner_sockets);
     }
 
   pid = raw_clone (clone_flags, NULL);
@@ -3634,14 +3655,14 @@ main (int    argc,
           close (mount_ready_pipe[1]);
           close (spawner_sockets[1]);
 
-          create_fd_socketpair (handoff_mount_sockets);
+          create_seqpacket_pair (handoff_mount_sockets);
 
-          run_control_broker(opt_control_socket, handoff_mount_sockets[0], spawner_sockets[0]);
+          start_broker(opt_control_socket, handoff_mount_sockets[0], spawner_sockets[0]);
           close (opt_control_socket);
           close (handoff_mount_sockets[0]);
           close (spawner_sockets[0]);
 
-          run_attacher(pid, mount_ready_pipe[0], handoff_mount_sockets[1]);
+          start_attacher(pid, mount_ready_pipe[0], handoff_mount_sockets[1]);
           close (mount_ready_pipe[0]);
           close (handoff_mount_sockets[1]);
         }
@@ -4054,7 +4075,7 @@ main (int    argc,
   if (opt_control_socket != -1)
     {
       close (spawner_sockets[0]);
-      run_spawner (spawner_sockets[1]);
+      start_spawner (spawner_sockets[1]);
       close (spawner_sockets[1]);
     }
 

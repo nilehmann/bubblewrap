@@ -39,13 +39,13 @@ typedef struct {
 } ControlMessage;
 
 bool  parse_control_message(void *buf, size_t len, ControlMessage *out);
-ssize_t read_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds);
+ssize_t recv_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds);
 ssize_t send_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds);
-void  create_fd_socketpair (int sockets[2]);
-int   send_mount_request (int         sockfd,
+void  create_seqpacket_pair (int sockets[2]);
+int   send_mount_handoff (int         sockfd,
                           int         src,
                           const char *dest);
-int   read_mount_request (int    sockfd,
+int   recv_mount_handoff (int    sockfd,
                           char  *buf,
                           size_t size,
                           int   *len);

@@ -27,10 +27,10 @@
 #include "control-socket.h"
 
 void
-create_fd_socketpair (int sockets[2])
+create_seqpacket_pair (int sockets[2])
 {
   if (socketpair (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0)
-    die_with_error ("Can't create mount handoff socket");
+    die_with_error ("Can't create socketpair");
 }
 
 static const struct {
@@ -46,7 +46,7 @@ static const struct {
    a NULL. Returns the number of fields, or -1 if there are more than MAX - 1
    (no room left for the NULL). */
 static int
-split_args (char *buf, int n, char **res, int max)
+split_fields (char *buf, int n, char **res, int max)
 {
   int count = 0;
   char *start = buf;
@@ -65,7 +65,7 @@ split_args (char *buf, int n, char **res, int max)
 }
 
 static bool
-parse_action (const char *name, Action *out)
+lookup_action (const char *name, Action *out)
 {
   for (size_t i = 0; i < N_ELEMENTS (request_types); i++)
     if (strcmp (name, request_types[i].name) == 0)
@@ -77,7 +77,7 @@ parse_action (const char *name, Action *out)
 }
 
 static size_t
-required_args (Action action)
+action_min_args (Action action)
 {
   switch (action)
     {
@@ -93,12 +93,12 @@ required_args (Action action)
 bool
 parse_control_message (void *buf, size_t len, ControlMessage *out)
 {
-  int n = split_args(buf, len, out->argv, CONTROL_MAX_ARGS);
+  int n = split_fields(buf, len, out->argv, CONTROL_MAX_ARGS);
   if (n <= 0)
     return false;
-  if (!parse_action(out->argv[0], &out->action))
+  if (!lookup_action(out->argv[0], &out->action))
     return false;
-  if ((size_t) n < 1 + required_args(out->action))
+  if ((size_t) n < 1 + action_min_args(out->action))
     return false;
 
   return true;
@@ -110,7 +110,7 @@ parse_control_message (void *buf, size_t len, ControlMessage *out)
    message), -1 on error (errno set), or -2 if the message or its fds were
    truncated: no fds are returned then. */
 ssize_t
-read_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds)
+recv_control_message (int sockfd, void *buf, size_t size, int fds[], int max_fds)
 {
   const ssize_t control_len_rcv = CMSG_SPACE(sizeof(int) * max_fds);
   _Alignas(struct cmsghdr) char control_buf_rcv[control_len_rcv];
@@ -188,7 +188,7 @@ send_control_message (int sockfd, void *buf, size_t len, int fds[], int max_fds)
 /* Send DEST and the fd SRC as one message. Returns -1 with errno set on
    failure (e.g. EPIPE if the peer exited; never raises SIGPIPE). */
 int
-send_mount_request (int sockfd, int src, const char *dest)
+send_mount_handoff (int sockfd, int src, const char *dest)
 {
   const ssize_t control_len_snd = CMSG_SPACE(sizeof(int));
   _Alignas(struct cmsghdr) char control_buf_snd[control_len_snd];
@@ -212,12 +212,12 @@ send_mount_request (int sockfd, int src, const char *dest)
   return 0;
 }
 
-/* Receive a message sent by send_mount_request() into BUF. *LEN is set to
+/* Receive a message sent by send_mount_handoff() into BUF. *LEN is set to
    recvmsg()'s result: 0 means the peer hung up, -1 an error (errno set).
    Returns the received fd, or -1 if there was none or the message was
    truncated (a received fd is closed then). */
 int
-read_mount_request (int sockfd, char *buf, size_t size, int *len)
+recv_mount_handoff (int sockfd, char *buf, size_t size, int *len)
 {
   const ssize_t control_len_rcv = CMSG_SPACE(sizeof(int));
   _Alignas(struct cmsghdr) char control_buf_rcv[control_len_rcv];

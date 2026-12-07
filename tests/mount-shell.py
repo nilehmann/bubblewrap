@@ -10,11 +10,15 @@ Terminal 2 (inject):
     tests/mount-shell.py bind /tmp/scratch /scratch
 
 Run a program in the sandbox (sends "exec\0CWD\0FIELD...\0": CWD is our
-current directory, FIELDs are sent verbatim). Each --fd N attaches our fd N, in order, and the write end of a
-notify pipe is always attached last. We wait for the spawner to
-write "exited\0CODE\0" or "killed\0SIGNAL\0" to the pipe and close it, and
-exit with CODE, or 128+SIGNAL:
-    tests/mount-shell.py exec htop                              # notify fd only
+current directory, FIELDs are sent verbatim). The fds attached are, in this
+fixed order, the program's stdin, stdout and stderr, then the write end of a
+notify pipe. Each --fd N (0, 1 or 2) passes our fd N as the program's fd N;
+the ones not given are /dev/null. The spawner writes "started\0PID\0"
+to it once the program runs (we print PID, the program's pid inside the
+sandbox), then "exited\0CODE\0" or "killed\0SIGNAL\0" when it ends, and
+closes it; we exit with CODE, or 128+SIGNAL:
+    tests/mount-shell.py exec -- sh -c 'sleep 5'                # stdio on /dev/null
+    tests/mount-shell.py exec --fd 1 -- ls                      # only our stdout
     tests/mount-shell.py exec --fd 0 --fd 1 --fd 2 -- htop      # this terminal
 When fd 0 is attached and is a terminal we lead the session of, we let go of
 it first, so the program can make it its controlling terminal: run this as
@@ -208,33 +212,55 @@ def give_up_terminal():
     fcntl.ioctl(0, termios.TIOCNOTTY)
 
 
+def notices(f):
+    """Yield each "EVENT\0VALUE\0" notice from the notify pipe as it arrives,
+    until EOF."""
+    buf = b""
+    while chunk := f.read(64):
+        buf += chunk
+        while buf.count(b"\0") >= 2:
+            event, value, buf = buf.split(b"\0", 2)
+            if not value.isdigit():
+                sys.exit(f"malformed notice: {[event, value]!r}")
+            yield event, int(value)
+    if buf:
+        sys.exit(f"truncated notice: {buf!r}")
+
+
 def wait_exit(fd):
-    """Read the spawner's notice from the notify pipe until EOF; return the
-    exit code to use: CODE for "exited\0CODE\0", 128+SIGNAL for "killed"."""
-    notice = b""
-    while chunk := os.read(fd, 64):
-        notice += chunk
-    os.close(fd)
-    match notice.split(b"\0")[:-1]:
-        case [b"exited", code] if code.isdigit():
-            return int(code)
-        case [b"killed", sig] if sig.isdigit():
-            name = signal.strsignal(int(sig)) or f"signal {int(sig)}"
-            print(f"[mount-shell] killed: {name}", file=sys.stderr)
-            return 128 + int(sig)
-        case []:
-            sys.exit("no exit notice: the spawner closed the pipe without one")
-        case parts:
-            sys.exit(f"malformed exit notice: {parts!r}")
+    """Follow the spawner's notices: "started\0PID\0" (we print PID), then
+    "exited\0CODE\0" or "killed\0SIGNAL\0", which is the last. Return the
+    exit code to use: CODE, or 128+SIGNAL."""
+    with open(fd, "rb", buffering=0) as f:
+        it = notices(f)
+        match next(it, None):
+            case None:
+                sys.exit("not started: the spawner closed the pipe without a notice")
+            case (b"started", pid):
+                print(f"[mount-shell] started: pid {pid} in the sandbox", file=sys.stderr)
+            case notice:
+                sys.exit(f"expected a started notice, got {notice!r}")
+        match next(it, None):
+            case None:
+                sys.exit("lost: the spawner closed the pipe without an exit notice")
+            case (b"exited", code):
+                return code
+            case (b"killed", n):
+                name = signal.strsignal(n) or f"signal {n}"
+                print(f"[mount-shell] killed: {name}", file=sys.stderr)
+                return 128 + n
+            case notice:
+                sys.exit(f"expected an exit notice, got {notice!r}")
 
 
 def exec_(args):
-    """Ask the sandbox to run FIELDS, attaching a notify pipe and the fds given
-    with --fd, then wait for the program to finish and exit with its status."""
-    usage = "usage: exec [--fd N]... [--] FIELD..."
+    """Ask the sandbox to run FIELDS with the fds given with --fd as the same
+    fds of the program (/dev/null for the rest) and a notify pipe, then wait for
+    the program to finish and exit with its status."""
+    usage = "usage: exec [--fd 0|1|2]... [--] FIELD..."
     fds = []
     while args[:1] == ["--fd"]:
-        if len(args) < 2 or not args[1].isdigit():
+        if len(args) < 2 or args[1] not in ("0", "1", "2"):
             sys.exit(usage)
         fds.append(int(args[1]))
         args = args[2:]
@@ -246,10 +272,14 @@ def exec_(args):
     sock = connect()
     if 0 in fds:
         give_up_terminal()
+    devnull = os.open(os.devnull, os.O_RDWR)
     notify_r, notify_w = os.pipe()
     try:
-        socket.send_fds(sock, [request], [*fds, notify_w])
+        # fixed order: stdin, stdout, stderr, notify; /dev/null for any not given
+        stdio = [n if n in fds else devnull for n in range(3)]
+        socket.send_fds(sock, [request], [*stdio, notify_w])
     finally:
+        os.close(devnull)
         os.close(notify_w)  # the spawner holds the only write end: EOF when it closes
     parts = recv_packet(sock).split(b"\0")[:-1]
 
